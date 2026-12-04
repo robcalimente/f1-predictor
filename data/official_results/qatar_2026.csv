@@ -1,0 +1,23 @@
+driver,grid_position,finish_position,classified_status,points,best_lap_seconds
+ANT,2,1,Finished,25,85.407
+RUS,1,2,Finished,18,86.444
+PIA,4,3,Finished,15,86.533
+VER,6,4,Finished,12,86.142
+NOR,3,5,Finished,10,86.171
+HAM,9,6,Finished,8,86.693
+LEC,7,7,Finished,6,86.471
+HAD,5,8,Finished,4,86.406
+LAW,10,9,+1 Lap,2,87.296
+BOR,13,10,+1 Lap,1,87.928
+BEA,11,11,+1 Lap,0,87.744
+HUL,15,12,+1 Lap,0,87.533
+COL,14,13,+1 Lap,0,86.722
+GAS,12,14,+1 Lap,0,87.292
+SAI,16,15,+1 Lap,0,88.539
+CAM,18,16,+1 Lap,0,87.596
+ALB,17,17,+2 Laps,0,88.498
+PER,22,18,+2 Laps,0,88.557
+BOT,21,19,+3 Laps,0,90.563
+ALO,19,,Did not finish,0,89.309
+STR,20,,Did not finish,0,90.214
+LIN,8,,Did not finish,0,90.561
