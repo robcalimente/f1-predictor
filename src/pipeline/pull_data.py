@@ -15,6 +15,8 @@ from pathlib import Path
 import fastf1
 import pandas as pd
 
+from result_coverage import missing_completed_races, official_qatar_backfill
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = REPO_ROOT / ".fastf1_cache"
 RAW_DIR = REPO_ROOT / "data" / "raw"
@@ -107,8 +109,9 @@ def session_speeds(session) -> dict:
     return speeds
 
 
-def pull_season(year: int) -> pd.DataFrame:
-    schedule = fastf1.get_event_schedule(year, include_testing=False)
+def pull_season(year: int, schedule=None) -> pd.DataFrame:
+    if schedule is None:
+        schedule = fastf1.get_event_schedule(year, include_testing=False)
     rows = []
     for _, event in schedule.iterrows():
         round_num = event["RoundNumber"]
@@ -206,7 +209,18 @@ def main():
 
         print(f"{year}: pulling...")
         try:
-            df = pull_season(year)
+            schedule = fastf1.get_event_schedule(year, include_testing=False)
+            df = pull_season(year, schedule)
+            if year == 2026:
+                df = official_qatar_backfill(
+                    df, REPO_ROOT / "data" / "official_results" / "qatar_2026.csv"
+                )
+            if is_current_season:
+                missing = missing_completed_races(df, schedule)
+                if missing:
+                    current_note = "missing completed race results: " + ", ".join(missing)
+                    print(f"{year}: {current_note}; keeping existing file")
+                    continue
         except Exception as exc:
             print(f"{year}: failed entirely: {exc}")
             if is_current_season:

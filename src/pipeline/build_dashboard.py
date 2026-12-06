@@ -267,12 +267,15 @@ def team_swatch(team: str) -> str:
 
 
 def load_data():
-    next_race = pd.read_parquet(PROCESSED_DIR / "next_race_predictions.parquet")
+    forecast_path = PROCESSED_DIR / "next_race_predictions.parquet"
+    archive_path = PROCESSED_DIR / "last_pre_race_predictions.parquet"
+    next_race = pd.read_parquet(forecast_path) if forecast_path.exists() else pd.DataFrame()
+    archive = pd.read_parquet(archive_path) if archive_path.exists() else pd.DataFrame()
     wf = pd.read_parquet(PROCESSED_DIR / "walk_forward_predictions.parquet")
     features = pd.read_parquet(PROCESSED_DIR / "features.parquet")
     with open(PROCESSED_DIR / "eval_metrics.json") as f:
         metrics = json.load(f)
-    return next_race, wf, features, metrics
+    return next_race, archive, wf, features, metrics
 
 
 def next_race_table_html(next_race: pd.DataFrame) -> str:
@@ -571,15 +574,47 @@ def headline_cards_html(metrics: dict) -> str:
     return f'<div class="stat-rail">{"".join(cards)}</div>'
 
 
-def build_index_html(next_race: pd.DataFrame, wf: pd.DataFrame, features: pd.DataFrame, metrics: dict, track_shapes: dict, generated_at: str) -> str:
-    event_name = next_race["event_name"].iloc[0]
-    archetype_key = next_race["archetype"].iloc[0]
+def forecast_html(forecast: pd.DataFrame, track_shapes: dict, *, archived: bool = False) -> str:
+    if forecast.empty:
+        return "" if archived else """
+<h2>No upcoming race forecast</h2>
+<p class="note">See race-by-race history below for the latest scored results.</p>
+"""
+    event_name = forecast["event_name"].iloc[0]
+    archetype_key = forecast["archetype"].iloc[0]
     archetype_label = ARCHETYPE_LABELS.get(archetype_key, archetype_key)
-    next_circuit_key = next_race["circuit_key"].iloc[0] if "circuit_key" in next_race.columns else None
+    circuit_key = forecast["circuit_key"].iloc[0] if "circuit_key" in forecast.columns else None
+    heading = "Archived pre-race forecast" if archived else "Next race"
+    note = (
+        "This is the original saved forecast, not the walk-forward estimates shown in race history."
+        if archived else "Predictions assume a clean race for every driver (no DNFs modeled)."
+    )
+    section_id = "archive" if archived else "next"
+    return f"""<h2>{heading}</h2>
+<div class="race-hero">
+  <div class="race-hero-text">
+    <span class="event">{event_name}</span>
+    <span class="archetype-tag">{archetype_motif_svg(archetype_key)}{archetype_label}</span>
+  </div>
+  {track_outline_svg(circuit_key, track_shapes, section_id)}
+</div>
+<p class="note">{note}</p>
+{next_race_table_html(forecast)}"""
+
+
+def build_index_html(
+    next_race: pd.DataFrame, wf: pd.DataFrame, features: pd.DataFrame, metrics: dict,
+    track_shapes: dict, generated_at: str, archive: pd.DataFrame | None = None,
+) -> str:
+    archive = pd.DataFrame() if archive is None else archive
     scatter_html = scatter_figure(wf).to_html(
         full_html=False, include_plotlyjs="cdn", config={"displayModeBar": False}
     )
     races = build_race_history(wf, features)
+    history = f"""<h2>Race-by-race history</h2>
+<p class="note">Every race the model has scored, most recent first. Δ is actual minus predicted; green means
+the result beat the prediction, red means it missed.</p>
+{history_browser_html(races, track_shapes)}"""
 
     return f"""<!doctype html>
 <html><head><meta charset="utf-8">
@@ -594,16 +629,8 @@ def build_index_html(next_race: pd.DataFrame, wf: pd.DataFrame, features: pd.Dat
 <p class="subtitle">Three LightGBM models, trained on 2018-2026 F1 data, predict qualifying pace, finishing
 position, and points -- separating a driver's slow-moving track skill from a team's fast-moving car form.</p>
 
-<h2>Next race</h2>
-<div class="race-hero">
-  <div class="race-hero-text">
-    <span class="event">{event_name}</span>
-    <span class="archetype-tag">{archetype_motif_svg(archetype_key)}{archetype_label}</span>
-  </div>
-  {track_outline_svg(next_circuit_key, track_shapes, "next")}
-</div>
-<p class="note">Predictions assume a clean race for every driver (no DNFs modeled).</p>
-{next_race_table_html(next_race)}
+{forecast_html(next_race, track_shapes)}
+{history if next_race.empty else ""}
 
 <h2>Model track record</h2>
 <p class="note">Out-of-sample accuracy, walk-forward validated: every prediction below was made without the
@@ -611,10 +638,9 @@ model ever seeing that race's actual result during training.</p>
 {headline_cards_html(metrics)}
 {scatter_html}
 
-<h2>Race-by-race history</h2>
-<p class="note">Every race the model has scored, most recent first. Δ is actual minus predicted; green means
-the result beat the prediction, red means it missed.</p>
-{history_browser_html(races, track_shapes)}
+{history if not next_race.empty else ""}
+
+{forecast_html(archive, track_shapes, archived=True)}
 
 <footer>Built from FastF1 data. See <a href="methodology.html">how this works</a> for the full methodology.</footer>
 </div>
@@ -756,7 +782,7 @@ not a random train/test split, which would leak future information into training
 
 def main():
     DOCS_DIR.mkdir(exist_ok=True)
-    next_race, wf, features, metrics = load_data()
+    next_race, archive, wf, features, metrics = load_data()
 
     shap_importance = None
     shap_path = PROCESSED_DIR / "shap_importance.json"
@@ -773,7 +799,7 @@ def main():
     generated_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     (DOCS_DIR / "index.html").write_text(
-        build_index_html(next_race, wf, features, metrics, track_shapes, generated_at)
+        build_index_html(next_race, wf, features, metrics, track_shapes, generated_at, archive)
     )
     (DOCS_DIR / "methodology.html").write_text(build_methodology_html(metrics, shap_importance, generated_at))
     print(f"Wrote {DOCS_DIR / 'index.html'} and {DOCS_DIR / 'methodology.html'}")
