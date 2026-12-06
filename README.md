@@ -80,3 +80,14 @@ python src/pipeline/generate_predictions.py  # predicts the next unraced event o
 python src/pipeline/evaluate.py        # computes MAE/rank-correlation/accuracy metrics
 python src/pipeline/build_dashboard.py # renders docs/ static site
 ```
+
+### End-of-season dashboard
+
+After the final event is scored, the forecast step exits successfully without
+making a new prediction. It moves the last saved pre-race forecast to
+`data/processed/last_pre_race_predictions.parquet` byte for byte. The dashboard
+lists the latest actual results in race history and labels the saved table as
+an archived forecast, separate from walk-forward model estimates.
+
+The [December 4, 2026 Abu Dhabi forecast](https://github.com/robcalimente/f1-predictor/blob/64e95942c08a8320b23a75cccf2dfae66c7de67b/data/processed/next_race_predictions.parquet)
+is pinned to its original pre-race revision.

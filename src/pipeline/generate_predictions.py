@@ -7,7 +7,8 @@ dataset -- a reasonable proxy; mid-season driver swaps are rare and would
 just look like a one-off cold start for that seat, same as any other
 team-switch case.
 
-Output: data/processed/next_race_predictions.parquet
+Output: data/processed/next_race_predictions.parquet, moved to
+last_pre_race_predictions.parquet once the season is complete.
 """
 import pickle
 from pathlib import Path
@@ -28,14 +29,21 @@ CACHE_DIR = REPO_ROOT / ".fastf1_cache"
 CURRENT_SEASON = 2026
 
 
-def find_next_race(features_df: pd.DataFrame) -> dict:
+def find_next_race(features_df: pd.DataFrame) -> dict | None:
     fastf1.Cache.enable_cache(str(CACHE_DIR))
     schedule = fastf1.get_event_schedule(CURRENT_SEASON, include_testing=False)
+
+    schedule = schedule.loc[
+        schedule["RoundNumber"].gt(0)
+        & ~schedule["EventFormat"].str.lower().isin({"testing", "cancelled", "canceled"})
+    ]
+    if schedule.empty:
+        raise RuntimeError(f"No race schedule returned for {CURRENT_SEASON}")
 
     raced_rounds = set(features_df.loc[features_df["season"] == CURRENT_SEASON, "round"])
     upcoming = schedule[~schedule["RoundNumber"].isin(raced_rounds)].sort_values("RoundNumber")
     if upcoming.empty:
-        raise RuntimeError(f"No unraced rounds left in {CURRENT_SEASON} schedule")
+        return None
 
     next_event = upcoming.iloc[0]
     return {
@@ -112,10 +120,18 @@ def build_snapshot_rows(
 
 def main():
     features_df = pd.read_parquet(PROCESSED_DIR / "features.parquet")
+    next_race = find_next_race(features_df)
+    out_path = PROCESSED_DIR / "next_race_predictions.parquet"
+    if next_race is None:
+        # Do not rebuild the forecast using data from the race it predicted.
+        if out_path.exists():
+            out_path.replace(PROCESSED_DIR / "last_pre_race_predictions.parquet")
+        print(f"{CURRENT_SEASON} season complete; no new forecast to generate")
+        return
+
     with open(PROCESSED_DIR / "feature_state.pkl", "rb") as f:
         feature_state = pickle.load(f)
 
-    next_race = find_next_race(features_df)
     archetypes = pd.read_csv(ARCHETYPE_CSV)
     archetype_row = archetypes[archetypes["circuit_key"] == next_race["circuit_key"]]
     if archetype_row.empty:
@@ -160,7 +176,6 @@ def main():
     snapshot["event_name"] = next_race["event_name"]
     snapshot["circuit_key"] = next_race["circuit_key"]
 
-    out_path = PROCESSED_DIR / "next_race_predictions.parquet"
     snapshot.to_parquet(out_path, index=False)
     print(f"Next race: {next_race['event_name']} ({archetype})")
     print(
