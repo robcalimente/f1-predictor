@@ -1,13 +1,7 @@
-"""Pull race + qualifying results for all seasons in SEASON_RANGE via FastF1.
-
-Writes one row per driver per race to data/raw/results_<year>.parquet.
-Safe to re-run: skips a PAST season's file if it already exists (those are
-final and won't change). The current calendar year is always re-pulled in
-full, since new races keep completing throughout its season -- otherwise a
-weekly automation run would never pick up that week's new result once the
-file exists once. Set FORCE=1 to re-pull every season regardless.
+"""Incrementally ingest missing, completed F1 rounds without replacing good history.
+Scheduled runs emit a GitHub Actions gate; idle weeks do not rebuild artifacts.
 """
-import datetime
+import argparse
 import os
 import time
 from pathlib import Path
@@ -15,14 +9,13 @@ from pathlib import Path
 import fastf1
 import pandas as pd
 
-from result_coverage import missing_completed_races, official_qatar_backfill
+from result_coverage import official_qatar_backfill
+from season_schedule import SCHEDULE_DIR, completed_events, forecast_event, get_schedule, normalize, utc_now
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = REPO_ROOT / ".fastf1_cache"
 RAW_DIR = REPO_ROOT / "data" / "raw"
-SEASON_RANGE = range(2018, 2027)  # 2018-2026 inclusive
-CURRENT_SEASON = datetime.date.today().year
-FORCE = os.environ.get("FORCE") == "1"
+PROCESSED_DIR = REPO_ROOT / "data" / "processed"
 
 CACHE_DIR.mkdir(exist_ok=True)
 RAW_DIR.mkdir(parents=True, exist_ok=True)
@@ -116,7 +109,7 @@ def pull_season(year: int, schedule=None) -> pd.DataFrame:
     for _, event in schedule.iterrows():
         round_num = event["RoundNumber"]
         event_name = event["EventName"]
-        is_sprint = "Sprint" in str(event.get("EventFormat", ""))
+        is_sprint = "sprint" in str(event.get("EventFormat", "")).lower()
 
         pull_weather = year >= WEATHER_MIN_SEASON
 
@@ -196,93 +189,127 @@ def pull_season(year: int, schedule=None) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def main():
-    current_ok = False
-    current_note = "not attempted"
-
-    for year in SEASON_RANGE:
-        out_path = RAW_DIR / f"results_{year}.parquet"
-        is_current_season = year == CURRENT_SEASON
-        if out_path.exists() and not FORCE and not is_current_season:
-            print(f"{year}: already pulled, skipping (set FORCE=1 to refresh)")
-            continue
-
-        print(f"{year}: pulling...")
-        try:
-            schedule = fastf1.get_event_schedule(year, include_testing=False)
-            df = pull_season(year, schedule)
-            if year == 2026:
-                df = official_qatar_backfill(
-                    df, REPO_ROOT / "data" / "official_results" / "qatar_2026.csv"
-                )
-            if is_current_season:
-                missing = missing_completed_races(df, schedule)
-                if missing:
-                    current_note = "missing completed race results: " + ", ".join(missing)
-                    print(f"{year}: {current_note}; keeping existing file")
-                    continue
-        except Exception as exc:
-            print(f"{year}: failed entirely: {exc}")
-            if is_current_season:
-                current_note = f"pull raised {type(exc).__name__}: {exc}"
-            continue
-
-        if df.empty:
-            print(f"{year}: no data returned (season may not have started yet)")
-            if is_current_season:
-                # Only legitimate before the season's opening race.
-                current_ok = not out_path.exists()
-                current_note = "pull returned no rows"
-            continue
-
-        if out_path.exists():
-            existing_rows = len(pd.read_parquet(out_path))
-            # A rate-limited or otherwise partial re-pull of the current
-            # season must never clobber a more-complete previous pull --
-            # this happened once already (a CI run got rate-limited and
-            # silently overwrote a full season with a handful of rows).
-            if len(df) < existing_rows:
-                print(
-                    f"{year}: new pull has fewer rows ({len(df)}) than the existing "
-                    f"file ({existing_rows}) -- keeping the existing file, not overwriting"
-                )
-                if is_current_season:
-                    current_note = (
-                        f"pull returned {len(df)} rows vs {existing_rows} already on disk"
-                    )
-                continue
-
-        df.to_parquet(out_path, index=False)
-        print(f"{year}: wrote {len(df)} rows to {out_path}")
-        if is_current_season:
-            current_ok = True
-            current_note = f"wrote {len(df)} rows"
-
-    check_current_season(current_ok, current_note)
+def complete_rounds(raw):
+    """Completed rounds in an existing trusted snapshot."""
+    if raw.empty:
+        return set()
+    race = raw.loc[raw["session"].eq("race")]
+    quali = raw.loc[raw["session"].eq("quali")]
+    return {
+        int(rnd) for rnd, group in race.groupby("round")
+        if group["finish_position"].eq(1).sum() == 1
+        and group["driver"].is_unique
+        and group["driver"].notna().all()
+        and len(group) >= 18
+        and quali.loc[quali["round"].eq(rnd), "finish_position"].eq(1).any()
+    }
 
 
-def check_current_season(ok: bool, note: str) -> None:
-    """Fail the run rather than let a stale current season through.
-
-    Everything downstream -- features, models, predictions, dashboard -- is
-    rebuilt unconditionally and republished with a fresh "Updated" timestamp.
-    So a swallowed pull failure doesn't show up as a broken build; it shows up
-    as a dashboard that confidently displays last month's data. Exiting
-    non-zero here is what makes that failure visible.
-    """
-    if CURRENT_SEASON not in SEASON_RANGE:
-        print(
-            f"{CURRENT_SEASON} is outside SEASON_RANGE {SEASON_RANGE.start}-"
-            f"{SEASON_RANGE.stop - 1}; extend it to keep pulling current results."
+def validate_round(rows, year, round_number, expected_drivers):
+    if rows.empty or not rows["season"].eq(year).all() or not rows["round"].eq(round_number).all():
+        raise RuntimeError(f"{year} R{round_number}: empty or wrong round returned")
+    race = rows.loc[rows["session"].eq("race")]
+    quali = rows.loc[rows["session"].eq("quali")]
+    for frame in (race, quali):
+        if frame["driver"].isna().any() or frame["driver"].astype(str).str.strip().eq("").any() or not frame["driver"].is_unique:
+            raise RuntimeError(f"{year} R{round_number}: invalid driver IDs")
+    # Q can legitimately omit drivers who did not take part. Require the
+    # complete race entry list and genuine qualifying evidence.
+    if (len(race) != expected_drivers or race["finish_position"].eq(1).sum() != 1
+        or race["points"].isna().any() or len(quali) < expected_drivers - 3
+        or quali["finish_position"].eq(1).sum() != 1):
+        raise RuntimeError(
+            f"{year} R{round_number}: incomplete results "
+            f"({len(quali)} qualifying, {len(race)} race; expected {expected_drivers} race)"
         )
-        return
-    if not ok:
-        raise SystemExit(
-            f"ERROR {CURRENT_SEASON}: {note}. Refusing to continue -- the rest of the "
-            "pipeline would rebuild from the previous pull and republish the dashboard "
-            "with a fresh timestamp, hiding the fact that no new data arrived."
-        )
+
+
+def expected_field(year, existing):
+    grid = REPO_ROOT / "data" / "season_grids" / f"{year}.csv"
+    if grid.exists():
+        return len(pd.read_csv(grid))
+    if not existing.empty:
+        complete = complete_rounds(existing)
+        if complete:
+            return int(existing.loc[existing["round"].eq(max(complete)) & existing["session"].eq("race"), "driver"].nunique())
+    return 22 if year >= 2026 else 20
+
+
+def update_season(year, schedule, as_of=None):
+    """Append/replace only incomplete rounds, validate and write atomically."""
+    path = RAW_DIR / f"results_{year}.parquet"
+    existing = pd.read_parquet(path) if path.exists() else pd.DataFrame()
+    due = completed_events(schedule, as_of)
+    needed = due.loc[~due["RoundNumber"].isin(complete_rounds(existing))]
+    if needed.empty:
+        print(f"{year}: all completed rounds already on disk")
+        return False
+    print(f"{year}: fetching only missing completed rounds {needed['RoundNumber'].tolist()}")
+    field = expected_field(year, existing)
+    incoming = []
+    for _, event in needed.iterrows():
+        rnd = int(event["RoundNumber"])
+        rows = pull_season(year, needed.loc[needed["RoundNumber"].eq(rnd)])
+        if year == 2026 and rnd == 22:
+            rows = official_qatar_backfill(rows, REPO_ROOT / "data" / "official_results" / "qatar_2026.csv")
+        validate_round(rows, year, rnd, field)
+        incoming.append(rows)
+    keep = existing.loc[~existing["round"].isin(needed["RoundNumber"])] if not existing.empty else existing
+    updated = pd.concat([keep, *incoming], ignore_index=True)
+    if not set(due["RoundNumber"]).issubset(complete_rounds(updated)):
+        raise RuntimeError(f"{year}: missing completed race results; preserving existing file")
+    tmp = path.with_suffix(".tmp.parquet")
+    updated.to_parquet(tmp, index=False)
+    tmp.replace(path)
+    print(f"{year}: added {len(needed)} round(s), {len(updated)} total rows")
+    return True
+
+
+def workflow_needed(changed, schedule, as_of=None):
+    current = PROCESSED_DIR / "next_race_predictions.parquet"
+    if current.exists():
+        forecast = pd.read_parquet(current)
+        ids = forecast[["season", "round"]].drop_duplicates()
+        if len(ids) != 1:
+            raise RuntimeError("Live forecast has invalid season/round identity")
+        ident = tuple(int(x) for x in ids.iloc[0])
+        raw_path = RAW_DIR / f"results_{ident[0]}.parquet"
+        if raw_path.exists() and ident[1] in complete_rounds(pd.read_parquet(raw_path)):
+            return True  # archive original after scoring, including rollover
+    else:
+        ident = None
+    event = forecast_event(schedule, as_of)
+    if event is not None and ident != (utc_now(as_of).year, int(event["RoundNumber"])):
+        return True
+    return changed
+
+
+def main(as_of=None, scheduled=False):
+    now = utc_now(as_of)
+    current_year = now.year
+    changed = False
+    # Check the previous year too so an unfinished finale is not abandoned
+    # at midnight Jan 1; older existing snapshots remain untouched.
+    for year in range(2018, current_year + 1):
+        path = RAW_DIR / f"results_{year}.parquet"
+        if (year < 2026 or year < current_year - 1) and path.exists():
+            continue
+        prior_snapshot = SCHEDULE_DIR / f"{year}.csv"
+        schedule = (normalize(pd.read_csv(prior_snapshot)) if year < current_year and prior_snapshot.exists()
+                    else get_schedule(year))
+        changed = update_season(year, schedule, now) or changed
+        if year == current_year:
+            current_schedule = schedule
+    run = workflow_needed(changed, current_schedule, now)
+    print("Pipeline needed" if run else "No completed race or upcoming forecast due; skipping rebuild")
+    if scheduled and os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"run_pipeline={str(run).lower()}\n")
+    return run
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scheduled", action="store_true", help="Emit workflow gate")
+    args = parser.parse_args()
+    main(scheduled=args.scheduled)

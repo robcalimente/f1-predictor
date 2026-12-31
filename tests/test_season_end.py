@@ -10,13 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src" / "pipeline"))
 import build_dashboard as dashboard
 import generate_predictions as predictions
+from season_schedule import normalize
 
-SCHEDULE = pd.DataFrame([
-    (0, "Pre-season testing", "testing"),
-    (22, "Qatar Grand Prix", "conventional"),
-    (23, "Abu Dhabi Grand Prix", "conventional"),
-    (24, "Cancelled race", "cancelled"),
-], columns=["RoundNumber", "EventName", "EventFormat"])
+SCHEDULE = normalize(pd.DataFrame([
+    (22, "Qatar Grand Prix", "conventional", "Race", "2026-11-29T16:00:00Z", "Qualifying", "2026-11-28T16:00:00Z"),
+    (23, "Abu Dhabi Grand Prix", "conventional", "Race", "2026-12-06T13:00:00Z", "Qualifying", "2026-12-05T13:00:00Z"),
+    (24, "Cancelled race", "cancelled", "Race", "2026-12-13T13:00:00Z", "Qualifying", "2026-12-12T13:00:00Z"),
+], columns=["RoundNumber", "EventName", "EventFormat", "Session5", "Session5DateUtc", "Session4", "Session4DateUtc"]))
 FEATURES = pd.DataFrame([
     (2026, 22, "Qatar Grand Prix", "lusail", "VER", "Max Verstappen"),
     (2026, 23, "Abu Dhabi Grand Prix", "yas_marina", "VER", "Max Verstappen"),
@@ -35,35 +35,27 @@ WALK_FORWARD = pd.DataFrame([
 
 class SeasonEndTests(unittest.TestCase):
     def test_normal_forecast_then_complete_season(self):
-        with patch.object(predictions.fastf1.Cache, "enable_cache"), patch.object(
-            predictions.fastf1, "get_event_schedule", return_value=SCHEDULE
-        ), patch.object(predictions, "event_to_circuit_key", return_value="yas_marina"):
-            self.assertEqual(predictions.find_next_race(FEATURES.iloc[:1])["round"], 23)
-            self.assertIsNone(predictions.find_next_race(FEATURES))
+        self.assertEqual(predictions.find_next_race(FEATURES.iloc[:1], "2026-12-03T09:00:00Z", SCHEDULE)["round"], 23)
+        self.assertIsNone(predictions.find_next_race(FEATURES, "2026-12-07T09:00:00Z", SCHEDULE))
 
     def test_unavailable_schedule_is_not_completion(self):
-        with patch.object(predictions.fastf1.Cache, "enable_cache"), patch.object(
-            predictions.fastf1, "get_event_schedule", return_value=SCHEDULE.iloc[:0]
-        ):
-            with self.assertRaisesRegex(RuntimeError, "No race schedule returned"):
-                predictions.find_next_race(FEATURES)
+        with self.assertRaisesRegex(RuntimeError, "No race schedule"):
+            normalize(SCHEDULE.iloc[:0])
 
     def test_completed_entry_point_archives_unchanged_and_is_idempotent(self):
-        saved_bytes = b"pre-race forecast fixture; do not regenerate"
         with tempfile.TemporaryDirectory() as parent:
             directory = Path(parent)
             current = directory / "next_race_predictions.parquet"
             archived = directory / "last_pre_race_predictions.parquet"
-            current.write_bytes(saved_bytes)
-            with patch.object(predictions, "PROCESSED_DIR", directory), patch.object(
-                predictions.pd, "read_parquet", return_value=FEATURES
-            ), patch.object(predictions.fastf1.Cache, "enable_cache"), patch.object(
-                predictions.fastf1, "get_event_schedule", return_value=SCHEDULE
-            ):
-                predictions.main()
-                predictions.main()
+            FORECAST.to_parquet(current, index=False)
+            saved_bytes = current.read_bytes()
+            FEATURES.to_parquet(directory / "features.parquet", index=False)
+            with patch.object(predictions, "PROCESSED_DIR", directory):
+                predictions.main("2026-12-07T09:00:00Z", SCHEDULE)
+                predictions.main("2027-01-07T09:00:00Z", normalize(pd.read_csv(ROOT / "data/season_schedules/2027.csv")))
             self.assertFalse(current.exists())
             self.assertEqual(archived.read_bytes(), saved_bytes)
+            self.assertEqual((directory / "forecasts" / "2026_R23.parquet").read_bytes(), saved_bytes)
 
     def test_dashboard_entry_point_shows_results_first_and_labels_archive(self):
         with tempfile.TemporaryDirectory() as parent:

@@ -607,6 +607,7 @@ def build_index_html(
     track_shapes: dict, generated_at: str, archive: pd.DataFrame | None = None,
 ) -> str:
     archive = pd.DataFrame() if archive is None else archive
+    data_span = f"{int(features['season'].min())}-{int(features['season'].max())}"
     scatter_html = scatter_figure(wf).to_html(
         full_html=False, include_plotlyjs="cdn", config={"displayModeBar": False}
     )
@@ -626,7 +627,7 @@ the result beat the prediction, red means it missed.</p>
 <div class="wrap">
 
 <h1>Predicting driver &amp; team performance by track archetype</h1>
-<p class="subtitle">Three LightGBM models, trained on 2018-2026 F1 data, predict qualifying pace, finishing
+<p class="subtitle">Three LightGBM models, trained on {data_span} F1 data, predict qualifying pace, finishing
 position, and points -- separating a driver's slow-moving track skill from a team's fast-moving car form.</p>
 
 {forecast_html(next_race, track_shapes)}
@@ -695,7 +696,7 @@ def accuracy_detail_html(metrics: dict) -> str:
     return f'<h2>Accuracy in detail</h2>{table}'
 
 
-def build_methodology_html(metrics: dict, shap_importance: dict | None, generated_at: str) -> str:
+def build_methodology_html(metrics: dict, shap_importance: dict | None, generated_at: str, data_span: str = "2018-2026") -> str:
     shap_html = ""
     if shap_importance:
         cards = []
@@ -730,7 +731,7 @@ it can flip within a single season as teams bring upgrades, or across a regulati
 them separately:</p>
 <ul>
   <li><strong>Driver-archetype skill</strong>: an expanding average of the driver's own results at that
-      track archetype across the full 2018-2026 window, shrunk toward a "debut driver" league-average prior
+      track archetype across the full {data_span} window, shrunk toward a "debut driver" league-average prior
       when the driver has little or no history there (handles rookies and archetype debuts).</li>
   <li><strong>Team form</strong>: a rolling average of the team's last five races, plus a trend/slope term
       that captures a team getting faster or slower within a season (in-season upgrades), reset at each
@@ -801,7 +802,8 @@ def main():
     (DOCS_DIR / "index.html").write_text(
         build_index_html(next_race, wf, features, metrics, track_shapes, generated_at, archive)
     )
-    (DOCS_DIR / "methodology.html").write_text(build_methodology_html(metrics, shap_importance, generated_at))
+    (DOCS_DIR / "methodology.html").write_text(build_methodology_html(metrics, shap_importance, generated_at,
+        f"{int(features['season'].min())}-{int(features['season'].max())}"))
     print(f"Wrote {DOCS_DIR / 'index.html'} and {DOCS_DIR / 'methodology.html'}")
 
 

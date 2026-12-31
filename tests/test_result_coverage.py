@@ -25,7 +25,7 @@ class ResultCoverageTests(unittest.TestCase):
     def setUpClass(cls):
         raw = pd.read_parquet(ROOT / "data" / "raw" / "results_2026.parquet")
         # Reproduce the failure even after a corrected raw snapshot is committed.
-        cls.raw = raw.loc[~((raw["round"] == 22) & (raw["session"] == "race"))].copy()
+        cls.raw = raw.loc[~((raw["round"] == 22) & (raw["session"] == "race")) & raw["round"].ne(23)].copy()
 
     def test_qualifying_only_fails_coverage(self):
         self.assertEqual(missing_completed_races(self.raw, SCHEDULE, AS_OF), ["R22 Qatar Grand Prix"])
