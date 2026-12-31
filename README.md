@@ -73,10 +73,10 @@ python3.10 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-python src/pipeline/pull_data.py       # pulls 2018-2026 race/quali results via FastF1
+python src/pipeline/pull_data.py       # pulls missing completed race/quali results via FastF1
 python src/pipeline/build_features.py  # builds driver-skill and team-form features
 python src/pipeline/train_model.py     # trains the three LightGBM models, walk-forward validated
-python src/pipeline/generate_predictions.py  # predicts the next unraced event on the calendar
+python src/pipeline/generate_predictions.py  # generates a due pre-race forecast or archives a completed forecast
 python src/pipeline/evaluate.py        # computes MAE/rank-correlation/accuracy metrics
 python src/pipeline/build_dashboard.py # renders docs/ static site
 ```
@@ -91,3 +91,21 @@ an archived forecast, separate from walk-forward model estimates.
 
 The [December 4, 2026 Abu Dhabi forecast](https://github.com/robcalimente/f1-predictor/blob/64e95942c08a8320b23a75cccf2dfae66c7de67b/data/processed/next_race_predictions.parquet)
 is pinned to its original pre-race revision.
+
+### Scheduled refreshes and season rollover
+
+The Thursday and Monday workflows now check completed-race coverage and the
+pre-race forecast window first. They retrieve only missing completed rounds,
+retain prior raw data on incomplete results, and finish without rebuilding or
+publishing when there is no new result or due forecast. A completed forecast
+is archived byte-for-byte under data/processed/forecasts (and the latest
+original remains available in the dashboard). No model is trained on its
+own race result to recreate a pre-race forecast.
+
+The active season follows the UTC calendar year; previous-season coverage is
+checked across New Year's Day. An official calendar snapshot and confirmed
+entry list cover the 2027 opener until FastF1 exposes the live calendar and
+the first race has completed. The live calendar takes precedence. For future
+openers, add a verified driver grid in data/season_grids if none exists; do not
+silently predict a new season with the old roster. A real missing result or
+unknown schedule remains a failure, not a misleading successful refresh.

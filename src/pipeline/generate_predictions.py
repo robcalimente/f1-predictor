@@ -2,15 +2,14 @@
 final models (trained on all available data) and the current as-of-now
 feature snapshot (data/processed/feature_state.pkl from build_features.py).
 
-Current grid (driver -> team) is taken from the most recent race in the
-dataset -- a reasonable proxy; mid-season driver swaps are rare and would
-just look like a one-off cold start for that seat, same as any other
-team-switch case.
+The opener uses the confirmed season grid; subsequent forecasts use the most
+recent completed race as a proxy for the current driver/team lineup.
 
 Output: data/processed/next_race_predictions.parquet, moved to
 last_pre_race_predictions.parquet once the season is complete.
 """
 import pickle
+import shutil
 from pathlib import Path
 
 import fastf1
@@ -19,6 +18,7 @@ import pandas as pd
 from build_features import driver_archetype_blend, team_form_blend, circuit_conditions_blend, era_for_season
 from circuit_lookup import event_to_circuit_key
 from train_model import FEATURE_COLS
+from season_schedule import forecast_event, get_schedule, utc_now
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROCESSED_DIR = REPO_ROOT / "data" / "processed"
@@ -26,40 +26,71 @@ MODELS_DIR = REPO_ROOT / "models"
 ARCHETYPE_CSV = REPO_ROOT / "data" / "circuit_archetypes.csv"
 CACHE_DIR = REPO_ROOT / ".fastf1_cache"
 
-CURRENT_SEASON = 2026
+GRID_DIR = REPO_ROOT / "data" / "season_grids"
 
 
-def find_next_race(features_df: pd.DataFrame) -> dict | None:
+def find_next_race(features_df, as_of=None, schedule=None):
+    now = utc_now(as_of)
+    year = now.year
+    CACHE_DIR.mkdir(exist_ok=True)
     fastf1.Cache.enable_cache(str(CACHE_DIR))
-    schedule = fastf1.get_event_schedule(CURRENT_SEASON, include_testing=False)
-
-    schedule = schedule.loc[
-        schedule["RoundNumber"].gt(0)
-        & ~schedule["EventFormat"].str.lower().isin({"testing", "cancelled", "canceled"})
-    ]
-    if schedule.empty:
-        raise RuntimeError(f"No race schedule returned for {CURRENT_SEASON}")
-
-    raced_rounds = set(features_df.loc[features_df["season"] == CURRENT_SEASON, "round"])
-    upcoming = schedule[~schedule["RoundNumber"].isin(raced_rounds)].sort_values("RoundNumber")
-    if upcoming.empty:
+    schedule = get_schedule(year) if schedule is None else schedule
+    event = forecast_event(schedule, now)
+    if event is None:
         return None
-
-    next_event = upcoming.iloc[0]
+    round_number = int(event["RoundNumber"])
+    if ((features_df["season"].eq(year)) & (features_df["round"].eq(round_number))).any():
+        return None
     return {
-        "season": CURRENT_SEASON,
-        "round": int(next_event["RoundNumber"]),
-        "event_name": next_event["EventName"],
-        "circuit_key": event_to_circuit_key(next_event["EventName"], CURRENT_SEASON),
-        "is_sprint_weekend": "Sprint" in str(next_event.get("EventFormat", "")),
+        "season": year,
+        "round": round_number,
+        "event_name": event["EventName"],
+        "circuit_key": event_to_circuit_key(event["EventName"], year),
+        "is_sprint_weekend": "sprint" in str(event.get("EventFormat", "")).lower(),
     }
 
 
-def current_grid(features_df: pd.DataFrame) -> pd.DataFrame:
-    """Driver -> team as of the most recent race in the dataset."""
-    latest_race_order = features_df["race_order"].max()
-    latest = features_df[features_df["race_order"] == latest_race_order]
+def current_grid(features_df, year):
+    """Use the verified new-season grid before its first completed race."""
+    if not features_df["season"].eq(year).any():
+        path = GRID_DIR / f"{year}.csv"
+        if not path.exists():
+            raise RuntimeError(f"Missing verified season-opening grid for {year}")
+        grid = pd.read_csv(path)
+        if grid.empty or not grid["driver"].is_unique or grid.isna().any().any():
+            raise RuntimeError(f"Invalid season-opening grid for {year}")
+        return grid
+    latest = features_df.loc[features_df["season"].eq(year)]
+    latest = latest.loc[latest["race_order"].eq(latest["race_order"].max())]
     return latest[["driver", "driver_full_name", "team"]].drop_duplicates("driver")
+
+
+def forecast_identity(path):
+    ids = pd.read_parquet(path)[["season", "round"]].drop_duplicates()
+    if len(ids) != 1:
+        raise RuntimeError(f"Invalid forecast identity: {path}")
+    return tuple(int(x) for x in ids.iloc[0])
+
+
+def archive_completed_forecast(features_df):
+    """Archive the actual original parquet bytes, never a regenerated forecast."""
+    live = PROCESSED_DIR / "next_race_predictions.parquet"
+    if not live.exists():
+        return
+    year, rnd = forecast_identity(live)
+    if not (features_df["season"].eq(year) & features_df["round"].eq(rnd)).any():
+        return
+    directory = PROCESSED_DIR / "forecasts"
+    directory.mkdir(exist_ok=True)
+    archive = directory / f"{year}_R{rnd:02d}.parquet"
+    if archive.exists() and archive.read_bytes() != live.read_bytes():
+        raise RuntimeError(f"Refusing to overwrite original archived forecast {archive}")
+    shutil.copyfile(live, archive)
+    latest = PROCESSED_DIR / "last_pre_race_predictions.parquet"
+    if not latest.exists() or forecast_identity(latest) <= (year, rnd):
+        shutil.copyfile(live, latest)
+    live.unlink()
+    print(f"Archived original pre-race forecast for {year} R{rnd}")
 
 
 def build_snapshot_rows(
@@ -118,16 +149,19 @@ def build_snapshot_rows(
     return pd.DataFrame(rows)
 
 
-def main():
+def main(as_of=None, schedule=None):
     features_df = pd.read_parquet(PROCESSED_DIR / "features.parquet")
-    next_race = find_next_race(features_df)
+    archive_completed_forecast(features_df)
+    next_race = find_next_race(features_df, as_of, schedule)
     out_path = PROCESSED_DIR / "next_race_predictions.parquet"
     if next_race is None:
-        # Do not rebuild the forecast using data from the race it predicted.
-        if out_path.exists():
-            out_path.replace(PROCESSED_DIR / "last_pre_race_predictions.parquet")
-        print(f"{CURRENT_SEASON} season complete; no new forecast to generate")
+        print("No race forecast due in the current pre-race window")
         return
+    if out_path.exists():
+        if forecast_identity(out_path) == (next_race["season"], next_race["round"]):
+            print("Original forecast already exists; retaining it unchanged")
+            return
+        raise RuntimeError("Previous forecast remains unscored; refusing to overwrite it")
 
     with open(PROCESSED_DIR / "feature_state.pkl", "rb") as f:
         feature_state = pickle.load(f)
@@ -139,7 +173,7 @@ def main():
     archetype = archetype_row.iloc[0]["archetype"]
     era = era_for_season(next_race["season"])
 
-    grid = current_grid(features_df)
+    grid = current_grid(features_df, next_race["season"])
     snapshot = build_snapshot_rows(
         grid, archetype, era, next_race["season"], next_race["circuit_key"],
         next_race["is_sprint_weekend"], feature_state
@@ -176,7 +210,9 @@ def main():
     snapshot["event_name"] = next_race["event_name"]
     snapshot["circuit_key"] = next_race["circuit_key"]
 
-    snapshot.to_parquet(out_path, index=False)
+    tmp_path = out_path.with_suffix(".tmp.parquet")
+    snapshot.to_parquet(tmp_path, index=False)
+    tmp_path.replace(out_path)
     print(f"Next race: {next_race['event_name']} ({archetype})")
     print(
         snapshot[
